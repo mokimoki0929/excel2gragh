@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Excel グラフプロッター</title>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <style>
+    body {
+      font-family: Arial, "Hiragino Kaku Gothic ProN", Meiryo, sans-serif;
+      margin: 24px;
+      color: #222;
+    }
+    .panel {
+      max-width: 900px;
+      margin-bottom: 16px;
+      padding: 14px 16px;
+      border: 1px solid #ddd;
+      border-radius: 10px;
+      background: #fafafa;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px 20px;
+      align-items: center;
+      margin-top: 10px;
+    }
+    .chart-wrap {
+      width: 760px;
+      max-width: 100%;
+      height: 360px;
+      margin: 18px 0 34px;
+    }
+    canvas {
+      width: 100% !important;
+      height: 100% !important;
+    }
+    h2 {
+      margin-top: 30px;
+      font-size: 20px;
+    }
+    .note {
+      font-size: 13px;
+      color: #666;
+      line-height: 1.6;
+    }
+  </style>
+</head>
+<body>
+  <h1>Excel グラフプロッター</h1>
+
+  <div class="panel">
+    <input type="file" id="fileInput" accept=".xlsx,.xls,.csv" />
+    <div class="controls">
+      <label>
+        表示範囲:
+        <select id="rangeMode">
+          <option value="measured">結果の地点まで表示</option>
+          <option value="30">30日まで表示</option>
+        </select>
+      </label>
+
+      <label>
+        線のつなぎ方:
+        <select id="lineMode">
+          <option value="straight">直線でつなぐ</option>
+          <option value="smooth">滑らかにつなぐ</option>
+        </select>
+      </label>
+    </div>
+    <div class="note">
+      横軸は Day です。Day6 を左端、ほぼ原点として表示します。<br>
+      表の1列目に「DCW(g/5mL)」「Glucose(mg/dL)」のような項目名、横方向に「6日目」「12日目」などがある形式を想定しています。
+    </div>
+  </div>
+
+  <h2 id="dcwTitle">DCW</h2>
+  <div class="chart-wrap"><canvas id="dcwChart"></canvas></div>
+
+  <h2 id="glucoseTitle">Glucose</h2>
+  <div class="chart-wrap"><canvas id="glucoseChart"></canvas></div>
+
+<script>
+let parsedCharts = [];
+let chartInstances = [];
+
+const fileInput = document.getElementById("fileInput");
+const rangeMode = document.getElementById("rangeMode");
+const lineMode = document.getElementById("lineMode");
+
+fileInput.addEventListener("change", handleFile);
+rangeMode.addEventListener("change", renderAllCharts);
+lineMode.addEventListener("change", renderAllCharts);
+
+function getDay(value) {
+  if (value === null || value === undefined) return null;
+  const text = String(value).trim();
+  const match = text.match(/(\d+(?:\.\d+)?)/);
+  return match ? Number(match[1]) : null;
+}
+
+function getNameAndUnit(value) {
+  const text = String(value || "").trim();
+  const match = text.match(/^(.+?)\s*[\(（](.+?)[\)）]/);
+  if (match) return { name: match[1].trim(), unit: match[2].trim() };
+  return { name: text, unit: "" };
+}
+
+function isMissing(value) {
+  return value === null || value === undefined || String(value).trim() === "" || String(value).trim() === "-";
+}
+
+function toNumber(value) {
+  if (isMissing(value)) return null;
+  const n = Number(String(value).replace(/,/g, ""));
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseSheet(rows) {
+  const charts = [];
+
+  for (let r = 0; r < rows.length; r++) {
+    const first = rows[r]?.[0];
+    if (!first || !String(first).includes("(")) continue;
+
+    const { name, unit } = getNameAndUnit(first);
+    const header = rows[r];
+    const dayCols = [];
+
+    for (let c = 1; c < header.length; c++) {
+      const day = getDay(header[c]);
+      if (day !== null) dayCols.push({ col: c, day });
+    }
+    if (dayCols.length === 0) continue;
+
+    const datasets = [];
+    for (let rr = r + 1; rr < rows.length; rr++) {
+      const label = rows[rr]?.[0];
+      if (!label || String(label).trim() === "") break;
+      if (String(label).includes("(")) break;
+
+      const data = [];
+      for (const dc of dayCols) {
+        const y = toNumber(rows[rr][dc.col]);
+        if (y !== null) data.push({ x: dc.day, y });
+      }
+      if (data.length > 0) {
+        datasets.push({
+          label: String(label).trim(),
+          data,
+          pointRadius: 4,
+          pointHoverRadius: 6,
+          spanGaps: false
+        });
+      }
+    }
+
+    if (datasets.length > 0) {
+      charts.push({ name, unit, datasets });
+    }
+  }
+
+  return charts;
+}
+
+async function handleFile(event) {
+  const file = event.target.files[0];
+  if (!file) return;
+
+  const buffer = await file.arrayBuffer();
+  const workbook = XLSX.read(buffer, { type: "array" });
+  const sheet = workbook.Sheets[workbook.SheetNames[0]];
+  const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" });
+
+  parsedCharts = parseSheet(rows);
+  renderAllCharts();
+}
+
+function getMaxMeasuredDay(chartData) {
+  let maxDay = 6;
+  chartData.datasets.forEach(ds => {
+    ds.data.forEach(p => {
+      if (p.x > maxDay) maxDay = p.x;
+    });
+  });
+  return maxDay;
+}
+
+function renderAllCharts() {
+  chartInstances.forEach(ch => ch.destroy());
+  chartInstances = [];
+
+  const dcw = parsedCharts.find(c => c.name.toLowerCase().includes("dcw")) || parsedCharts[0];
+  const glucose = parsedCharts.find(c => c.name.toLowerCase().includes("glucose")) || parsedCharts[1];
+
+  renderChart("dcwChart", "dcwTitle", dcw);
+  renderChart("glucoseChart", "glucoseTitle", glucose);
+}
+
+function renderChart(canvasId, titleId, chartData) {
+  const title = document.getElementById(titleId);
+  const ctx = document.getElementById(canvasId);
+
+  if (!chartData) {
+    title.textContent = "";
+    return;
+  }
+
+  const yLabel = chartData.unit ? `${chartData.name} (${chartData.unit})` : chartData.name;
+  title.textContent = yLabel;
+
+  const maxX = rangeMode.value === "30" ? 30 : getMaxMeasuredDay(chartData);
+  const tensionValue = lineMode.value === "smooth" ? 0.35 : 0;
+
+  const datasets = chartData.datasets.map(ds => ({
+    ...ds,
+    tension: tensionValue
+  }));
+
+  const chart = new Chart(ctx, {
+    type: "line",
+    data: { datasets },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      parsing: false,
+      scales: {
+        x: {
+          type: "linear",
+          title: { display: true, text: "Day" },
+          min: 6,
+          max: maxX,
+          ticks: {
+            stepSize: 6,
+            callback: value => `Day${value}`
+          }
+        },
+        y: {
+          title: { display: true, text: yLabel },
+          beginAtZero: true
+        }
+      },
+      plugins: {
+        legend: { position: "top" },
+        tooltip: {
+          callbacks: {
+            title: items => `Day${items[0].parsed.x}`,
+            label: item => `${item.dataset.label}: ${item.parsed.y}`
+          }
+        }
+      }
+    }
+  });
+
+  chartInstances.push(chart);
+}
+</script>
+</body>
+</html>
